@@ -35,10 +35,14 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.LocalDateTime;
 import java.util.Map;
+import java.util.function.Consumer;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -150,6 +154,46 @@ class VoiceInterviewWebSocketHandlerTest {
     assertThat(messageCaptor.getValue().getPayload())
         .contains("\"type\":\"subtitle\"")
         .contains("这是当前轮回答");
+  }
+
+  @Test
+  @DisplayName("缺少百炼密钥时只提示一次，定时检查和音频帧均不触发重连")
+  void missingKeyStopsRetries() throws Exception {
+    var session = mock(WebSocketSession.class);
+    when(session.isOpen()).thenReturn(true);
+    handler = newHandler(new VoiceInterviewProperties(), new ObjectMapper());
+    prepareSttState(49L, session, false);
+    doAnswer(call -> {
+      Consumer<Throwable> error = call.getArgument(4);
+      error.accept(new QwenAsrService.MissingApiKeyException());
+      return null;
+    }).when(sttService).startTranscription(eq(49L), any(), any(), any(), any());
+
+    ReflectionTestUtils.invokeMethod(handler, "startDashScopeStt", 49L, session);
+    var scheduler = (ScheduledThreadPoolExecutor) ReflectionTestUtils.getField(handler, "utteranceMergeScheduler");
+    assertThat(scheduler.getQueue()).isEmpty();
+    ReflectionTestUtils.invokeMethod(handler, "checkAsrReadyOrRetry", 49L, session, 0);
+    ReflectionTestUtils.invokeMethod(handler, "handleUserAudio", 49L, "AA==");
+
+    var messages = ArgumentCaptor.forClass(TextMessage.class);
+    verify(session).sendMessage(messages.capture());
+    assertThat(messages.getValue().getPayload()).contains("请先配置百炼 ASR API Key");
+    verify(sttService, never()).restartTranscription(eq(49L), any(), any(), any(), any());
+    verify(sttService, never()).sendAudio(eq(49L), any());
+  }
+
+  @Test
+  @DisplayName("语音连接暂未就绪时保留定时重连")
+  void transientFailureStillRetries() throws Exception {
+    var session = mock(WebSocketSession.class);
+    when(session.isOpen()).thenReturn(true);
+    handler = newHandler(new VoiceInterviewProperties(), new ObjectMapper());
+    prepareSttState(49L, session, false);
+    ReflectionTestUtils.invokeMethod(handler, "checkAsrReadyOrRetry", 49L, session, 0);
+    verify(sttService).restartTranscription(eq(49L), any(), any(), any(), any());
+    var messages = ArgumentCaptor.forClass(TextMessage.class);
+    verify(session).sendMessage(messages.capture());
+    assertThat(messages.getValue().getPayload()).contains("asr_reconnecting");
   }
 
   private VoiceInterviewWebSocketHandler newHandler(VoiceInterviewProperties properties) {

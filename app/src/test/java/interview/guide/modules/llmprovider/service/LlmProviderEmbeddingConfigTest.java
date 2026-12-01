@@ -40,6 +40,7 @@ class LlmProviderEmbeddingConfigTest {
 
   @BeforeEach
   void setUp() {
+    when(settings.lockSettings(1L)).thenReturn(Optional.of(LlmGlobalSettingEntity.builder().id(1L).build()));
     service = new LlmProviderConfigService(properties, registry, providers, settings,
         encryption, new VoiceInterviewProperties(), null);
   }
@@ -84,13 +85,36 @@ class LlmProviderEmbeddingConfigTest {
     when(encryption.decrypt("nonce", "ciphertext")).thenReturn("test-key");
     when(providers.findByIdAndUserId("probe", 1L))
         .thenReturn(Optional.of(configured));
-    LlmGlobalSettingEntity setting = LlmGlobalSettingEntity.builder().id(1L).build();
-    when(settings.findById(1L)).thenReturn(Optional.of(setting));
+    LlmGlobalSettingEntity firstTime = LlmGlobalSettingEntity.builder().id(1L).build();
+    when(settings.lockSettings(1L)).thenReturn(Optional.of(firstTime));
 
     service.updateDefaultEmbeddingProvider(1L, new DefaultProviderDTO(null, "probe"));
 
-    verify(settings).save(setting);
-    assertThat(setting.getDefaultEmbeddingProviderId()).isEqualTo("probe");
+    verify(settings).save(firstTime);
+    assertThat(firstTime.getDefaultEmbeddingProviderId()).isEqualTo("probe");
+    assertThat(firstTime.getPendingEmbeddingProvider()).isNull();
+
+    LlmGlobalSettingEntity switching = LlmGlobalSettingEntity.builder()
+        .id(1L).defaultEmbeddingProviderId("old").build();
+    when(settings.lockSettings(1L)).thenReturn(Optional.of(switching));
+
+    service.updateDefaultEmbeddingProvider(1L, new DefaultProviderDTO(null, "probe"));
+
+    assertThat(switching.getPendingEmbeddingProvider()).isEqualTo("probe");
+    assertThat(switching.getDefaultEmbeddingProviderId()).isEqualTo("old");
+  }
+
+  @Test
+  @DisplayName("已有索引时拒绝原地替换活动向量模型")
+  void protectsActiveEmbeddingConfiguration() {
+    when(settings.lockSettings(1L)).thenReturn(Optional.of(LlmGlobalSettingEntity.builder()
+        .id(1L).defaultEmbeddingProviderId("probe").build()));
+    when(settings.hasIndexedChunks(1L)).thenReturn(true);
+    when(providers.findByIdAndUserId("probe", 1L)).thenReturn(Optional.of(provider(true, "original")));
+    assertThatThrownBy(() -> service.updateProvider(1L, "probe",
+        new UpdateProviderRequest(null, null, null, "another", 1024, true, null)))
+        .isInstanceOf(BusinessException.class).hasMessageContaining("重建");
+    verify(providers, never()).save(any());
   }
 
   @Test
@@ -120,6 +144,32 @@ class LlmProviderEmbeddingConfigTest {
     assertThatThrownBy(() -> service.updateDefaultEmbeddingProvider(1L, new DefaultProviderDTO(null, "probe")))
         .isInstanceOf(BusinessException.class).hasMessageContaining("不支持 Embedding");
     verify(settings, never()).save(any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  @DisplayName("失败目标可修改模型并重试，运行中的重建保护目标配置")
+  void editPendingTarget(boolean failed) {
+    var setting = LlmGlobalSettingEntity.builder().id(1L).defaultEmbeddingProviderId("old")
+        .pendingEmbeddingProvider("probe").embeddingRebuildFailed(failed).build();
+    when(settings.lockSettings(1L)).thenReturn(Optional.of(setting));
+    var target = provider(true, "wrong-model");
+    target.setApiKeyNonce("nonce");
+    target.setApiKeyCiphertext("ciphertext");
+    when(encryption.decrypt("nonce", "ciphertext")).thenReturn("test-key");
+    when(providers.findByIdAndUserId("probe", 1L)).thenReturn(Optional.of(target));
+    var update = new UpdateProviderRequest(null, null, null, "correct-model", 1024, true, null);
+    if (failed) {
+      service.updateProvider(1L, "probe", update);
+      assertThat(target.getEmbeddingModel()).isEqualTo("correct-model");
+      service.updateDefaultEmbeddingProvider(1L, new DefaultProviderDTO(null, "probe"));
+      assertThat(setting.isEmbeddingRebuildFailed()).isFalse();
+    } else {
+      assertThatThrownBy(() -> service.updateProvider(1L, "probe", update)).isInstanceOf(BusinessException.class);
+      assertThat(target.getEmbeddingModel()).isEqualTo("wrong-model");
+    }
+    assertThat(setting.getDefaultEmbeddingProviderId()).isEqualTo("old");
+    assertThat(setting.getPendingEmbeddingProvider()).isEqualTo("probe");
   }
 
   private CreateProviderRequest request(String model) {

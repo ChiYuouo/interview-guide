@@ -107,7 +107,8 @@ public class KnowledgeBaseVectorService {
                                   Runnable progressHeartbeat, SourceInfo source) {
         if (knowledgeBaseId == null)
             throw new BusinessException(ErrorCode.KNOWLEDGE_BASE_VECTORIZATION_FAILED, "向量化知识库失败：知识库不存在");
-        VectorStore ownedStore = embeddingConfig.vectorStoreForUser(ownerOfKnowledgeBases(List.of(knowledgeBaseId)));
+        Long ownerId = ownerOfKnowledgeBases(List.of(knowledgeBaseId));
+        VectorStore ownedStore = embeddingConfig.vectorStoreForUser(ownerId);
         String jobId = null;
         try {
             if (knowledgeBaseId == null) {
@@ -122,6 +123,7 @@ public class KnowledgeBaseVectorService {
             String fileHash = source.fileHash() == null || source.fileHash().isBlank()
                 ? DigestUtils.md5DigestAsHex(content.getBytes(StandardCharsets.UTF_8)) : source.fileHash();
             Map<String, Object> metadata = new LinkedHashMap<>();
+            metadata.put("user_id", ownerId.toString());
             metadata.put("source_kb_id", knowledgeBaseId.toString());
             metadata.put("source_name", source.name() == null ? "" : source.name());
             metadata.put("source_filename", source.filename() == null ? "" : source.filename());
@@ -198,7 +200,18 @@ public class KnowledgeBaseVectorService {
      * @return 相关文档列表
      */
     public List<Document> similaritySearch(String query, List<Long> knowledgeBaseIds, int topK, double minScore) {
-        VectorStore ownedStore = embeddingConfig.vectorStoreForUser(ownerOfKnowledgeBases(knowledgeBaseIds));
+        Long ownerId = ownerOfKnowledgeBases(knowledgeBaseIds);
+        VectorStore ownedStore = embeddingConfig.vectorStoreForUser(ownerId);
+        // A cutover can occur between obtaining the query embedding and pgvector's SQL search.
+        for (int attempt = 0; attempt < 2; attempt++) {
+            long epoch = vectorRepository.activeEmbeddingEpoch(ownerId);
+            List<Document> hits = searchCurrentIndex(ownedStore, query, knowledgeBaseIds, topK, minScore);
+            if (epoch == vectorRepository.activeEmbeddingEpoch(ownerId)) return hits;
+        }
+        throw new BusinessException(ErrorCode.KNOWLEDGE_BASE_QUERY_FAILED, "向量索引正在切换，请重试");
+    }
+
+    private List<Document> searchCurrentIndex(VectorStore ownedStore, String query, List<Long> knowledgeBaseIds, int topK, double minScore) {
         log.info("向量相似度搜索: queryLength={}, kbIds={}, topK={}, minScore={}",
             query.length(), knowledgeBaseIds, topK, minScore);
         
@@ -349,6 +362,7 @@ public class KnowledgeBaseVectorService {
         config.put("maxNumChunks", vectorProperties.getMaxNumChunks());
         config.put("keepSeparator", vectorProperties.isKeepSeparator());
         config.put("punctuationMarks", vectorProperties.getPunctuationMarks());
+        config.put("effectivePunctuationMarks", vectorProperties.getEffectivePunctuationMarks());
         config.put("strategyVersion", vectorProperties.getStrategyVersion());
         try {
             return new tools.jackson.databind.ObjectMapper().writeValueAsString(config);

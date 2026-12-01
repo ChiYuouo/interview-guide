@@ -6,6 +6,7 @@ import interview.guide.modules.llmprovider.service.LlmProviderConfigService;
 import interview.guide.modules.voiceinterview.config.VoiceInterviewProperties;
 import interview.guide.modules.voiceinterview.model.VoiceInterviewSessionEntity;
 import interview.guide.modules.voiceinterview.repository.VoiceInterviewSessionRepository;
+import java.util.ArrayList;
 import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -55,6 +56,26 @@ class QwenAsrServiceTest {
                 VoiceInterviewSessionEntity.builder().userId(7L).build()));
         when(configs.getAsrRuntimeConfig(7L)).thenReturn(asr);
         asrService = new QwenAsrService(configs, sessions);
+    }
+
+    @Test
+    @DisplayName("仅配置聊天模型时允许启动，使用实时识别时才提示缺少凭据")
+    void reportsMissingKeyOnTranscription() {
+        var emptyAsr = new VoiceInterviewProperties.AsrConfig();
+        emptyAsr.setApiKey("");
+        var configs = mock(LlmProviderConfigService.class);
+        var sessions = mock(VoiceInterviewSessionRepository.class);
+        when(sessions.findById(99L)).thenReturn(Optional.of(
+                VoiceInterviewSessionEntity.builder().userId(7L).build()));
+        when(configs.getAsrRuntimeConfig(7L)).thenReturn(emptyAsr);
+        var localAsr = new QwenAsrService(configs, sessions);
+
+        var errors = new ArrayList<Throwable>();
+        localAsr.startTranscription(99L, text -> {}, errors::add);
+        assertEquals(1, errors.size());
+        assertInstanceOf(QwenAsrService.MissingApiKeyException.class, errors.getFirst());
+        assertTrue(errors.getFirst().getMessage().contains("ASR API Key"));
+        assertFalse(localAsr.hasActiveSession(99L));
     }
 
     @Test

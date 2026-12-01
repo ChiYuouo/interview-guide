@@ -11,6 +11,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import interview.guide.common.log.ErrorLogSanitizer;
 import interview.guide.modules.llmprovider.service.LlmProviderConfigService;
+import interview.guide.modules.voiceinterview.config.VoiceInterviewProperties;
 import interview.guide.modules.voiceinterview.repository.VoiceInterviewSessionRepository;
 import interview.guide.common.exception.BusinessException;
 import interview.guide.common.exception.ErrorCode;
@@ -138,12 +139,15 @@ public class QwenAsrService {
         synchronized (lockForSession(sessionId)) {
             log.info("[Session: {}] Restarting DashScope ASR (stop + start)", sessionId);
             stopTranscription(sessionId);
+            if (loadAsrRuntimeOrReportMissingKey(sessionId, onError) == null) return;
             try {
                 Thread.sleep(200);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
             startTranscriptionLocked(sessionId, onFinal, onPartial, onReady, onError);
+
+            if (!sessions.containsKey(sessionId)) return;
 
             // Verify reconnection succeeded
             for (int attempt = 0; attempt < 10; attempt++) {
@@ -165,6 +169,29 @@ public class QwenAsrService {
         }
     }
 
+    public static final class MissingApiKeyException extends IllegalStateException {
+        public MissingApiKeyException() {
+            super("请先配置百炼 ASR API Key");
+        }
+    }
+
+    private VoiceInterviewProperties.AsrConfig loadAsrRuntimeOrReportMissingKey(
+            Long sessionId, Consumer<Throwable> onError) {
+        var session = sessionRepository.findById(sessionId).orElseThrow(() ->
+                new BusinessException(ErrorCode.VOICE_SESSION_NOT_FOUND, "语音面试会话不存在"));
+        try {
+            var runtime = configs.getAsrRuntimeConfig(session.getUserId());
+            if (runtime == null || runtime.getApiKey() == null || runtime.getApiKey().isBlank()) {
+                onError.accept(new MissingApiKeyException());
+                return null;
+            }
+            return runtime;
+        } catch (BusinessException e) {
+            onError.accept(new MissingApiKeyException());
+            return null;
+        }
+    }
+
     private void startTranscriptionLocked(
             Long sessionId,
             Consumer<String> onFinal,
@@ -175,9 +202,10 @@ public class QwenAsrService {
             throw new IllegalStateException("Session already exists: " + sessionId);
         }
 
-        var session = sessionRepository.findById(sessionId).orElseThrow(() ->
-                new BusinessException(ErrorCode.VOICE_SESSION_NOT_FOUND, "语音面试会话不存在"));
-        var runtime = configs.getAsrRuntimeConfig(session.getUserId());
+        var runtime = loadAsrRuntimeOrReportMissingKey(sessionId, onError);
+        if (runtime == null) {
+            return;
+        }
 
         try {
             // Build OmniRealtimeParam with connection settings

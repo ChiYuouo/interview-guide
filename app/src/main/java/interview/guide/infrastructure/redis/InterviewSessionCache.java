@@ -142,31 +142,25 @@ public class InterviewSessionCache {
     }
 
     /**
-     * 更新当前问题索引
+     * 一次写入本次答题后的完整会话，避免读者看到不同步的题号、答案和状态。
      */
-    public void updateCurrentIndex(Long userId, String sessionId, int currentIndex) {
-        getSession(userId, sessionId).ifPresent(session -> {
-            session.setCurrentIndex(currentIndex);
-            String key = buildSessionKey(userId, sessionId);
-            redisService.set(key, session, SESSION_TTL);
-            log.debug("更新会话进度: sessionId={}, currentIndex={}", sessionId, currentIndex);
-        });
+    public void saveProgress(Long userId, CachedSession session, List<InterviewQuestionDTO> questions,
+                             int index, SessionStatus status) {
+        try {
+            session.setQuestionsJson(objectMapper.writeValueAsString(questions));
+        } catch (JacksonException e) {
+            throw new BusinessException(ErrorCode.INTERNAL_ERROR, "序列化问题列表失败", e);
+        }
+        session.setCurrentIndex(index);
+        session.setStatus(status);
+        redisService.set(buildSessionKey(userId, session.getSessionId()), session, SESSION_TTL);
+        if (!isUnfinishedStatus(status) && session.getResumeId() != null) {
+            removeResumeSessionMapping(userId, session.getResumeId(), session.getSessionId());
+        }
     }
 
-    /**
-     * 更新问题列表（用于保存答案）
-     */
-    public void updateQuestions(Long userId, String sessionId, List<InterviewQuestionDTO> questions) {
-        getSession(userId, sessionId).ifPresent(session -> {
-            try {
-                session.setQuestionsJson(objectMapper.writeValueAsString(questions));
-                String key = buildSessionKey(userId, sessionId);
-                redisService.set(key, session, SESSION_TTL);
-                log.debug("更新会话问题: sessionId={}", sessionId);
-            } catch (JacksonException e) {
-                log.error("序列化问题列表失败", e);
-            }
-        });
+    public void invalidateProgress(Long userId, String sessionId) {
+        redisService.delete(buildSessionKey(userId, sessionId));
     }
 
     /**

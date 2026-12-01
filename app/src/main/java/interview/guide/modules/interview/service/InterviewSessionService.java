@@ -8,6 +8,7 @@ import interview.guide.common.model.AsyncTaskStatus;
 import interview.guide.infrastructure.redis.InterviewSessionCache;
 import interview.guide.infrastructure.redis.InterviewSessionCache.CachedSession;
 import interview.guide.infrastructure.redis.RedisService;
+import interview.guide.infrastructure.redis.RedisService.LockedOperation;
 import interview.guide.modules.interview.listener.EvaluateStreamProducer;
 import interview.guide.modules.interview.model.CreateInterviewRequest;
 import interview.guide.modules.interview.model.HistoricalQuestion;
@@ -165,11 +166,11 @@ public class InterviewSessionService {
                 persistenceService.saveSession(userId, sessionId, request.resumeId(),
                     questions.size(), questions, selectedProvider, skillId, difficulty);
             } catch (Exception e) {
-                log.warn("保存面试会话到数据库失败: {}", e.getMessage());
+                throw new BusinessException(ErrorCode.INTERNAL_ERROR, "创建面试会话失败，请重试", e);
             }
         }
 
-        // 幂等请求必须先成功落库，再写入易失缓存，保证进程异常后可从数据库恢复。
+        // 题单落库成功后才能写缓存并返回会话 ID。
         sessionCache.saveSession(
             userId,
             sessionId,
@@ -240,19 +241,7 @@ public class InterviewSessionService {
      * 获取会话信息（优先从缓存获取，缓存未命中则从数据库恢复）
      */
     public InterviewSessionDTO getSession(Long userId, String sessionId) {
-        // 1. 尝试从 Redis 缓存获取
-        Optional<CachedSession> cachedOpt = sessionCache.getSession(userId, sessionId);
-        if (cachedOpt.isPresent()) {
-            return toDTO(cachedOpt.get());
-        }
-
-        // 2. 缓存未命中，从数据库恢复
-        CachedSession restoredSession = restoreSessionFromDatabase(userId, sessionId);
-        if (restoredSession == null) {
-            throw new BusinessException(ErrorCode.INTERVIEW_SESSION_NOT_FOUND);
-        }
-
-        return toDTO(restoredSession);
+        return toDTO(sessionCache.getSession(userId, sessionId).orElseGet(() -> restoreOnMiss(userId, sessionId)));
     }
 
     /**
@@ -265,7 +254,7 @@ public class InterviewSessionService {
             if (cachedSessionIdOpt.isPresent()) {
                 String sessionId = cachedSessionIdOpt.get();
                 Optional<CachedSession> cachedOpt = sessionCache.getSession(userId, sessionId);
-                if (cachedOpt.isPresent()) {
+                if (cachedOpt.isPresent() && isUnfinished(cachedOpt.get().getStatus())) {
                     log.debug("从 Redis 缓存找到未完成会话: resumeId={}, sessionId={}", resumeId, sessionId);
                     return Optional.of(toDTO(cachedOpt.get()));
                 }
@@ -277,15 +266,20 @@ public class InterviewSessionService {
                 return Optional.empty();
             }
 
-            InterviewSessionEntity entity = entityOpt.get();
-            CachedSession restoredSession = restoreSessionFromEntity(userId, entity);
-            if (restoredSession != null) {
-                return Optional.of(toDTO(restoredSession));
+            InterviewSessionDTO session = getSession(userId, entityOpt.get().getSessionId());
+            if (isUnfinished(session.status())) {
+                return Optional.of(session);
             }
+        } catch (BusinessException e) {
+            throw e;
         } catch (Exception e) {
-            log.error("恢复未完成会话失败: {}", e.getMessage(), e);
+            throw new BusinessException(ErrorCode.INTERNAL_ERROR, "恢复未完成会话失败", e);
         }
         return Optional.empty();
+    }
+
+    private boolean isUnfinished(SessionStatus status) {
+        return status == SessionStatus.CREATED || status == SessionStatus.IN_PROGRESS;
     }
 
     /**
@@ -301,14 +295,18 @@ public class InterviewSessionService {
     /**
      * 从数据库恢复会话并缓存到 Redis
      */
-    private CachedSession restoreSessionFromDatabase(Long userId, String sessionId) {
-        try {
-            Optional<InterviewSessionEntity> entityOpt = persistenceService.findOwnedSession(userId, sessionId);
-            return entityOpt.map(entity -> restoreSessionFromEntity(userId, entity)).orElse(null);
-        } catch (Exception e) {
-            log.error("从数据库恢复会话失败: {}", e.getMessage(), e);
-            return null;
-        }
+    private CachedSession restoreOnMiss(Long userId, String sessionId) {
+        return withSessionLock(userId, sessionId, () -> sessionCache.getSession(userId, sessionId).orElseGet(() -> {
+            InterviewSessionEntity entity = persistenceService.findOwnedSession(userId, sessionId)
+                .orElseThrow(() -> new BusinessException(ErrorCode.INTERVIEW_SESSION_NOT_FOUND));
+            return restoreSessionFromEntity(userId, entity);
+        }));
+    }
+
+    private <T> T withSessionLock(Long userId, String sessionId, LockedOperation<T> operation) {
+        // 同一场面试的缓存回填、暂存和提交顺序执行。Redisson 在持锁期间自动续期。
+        return redisService.executeWithLock("interview:progress:" + userId + ":" + sessionId, 5, -1,
+            TimeUnit.SECONDS, operation);
     }
 
     /**
@@ -351,10 +349,9 @@ public class InterviewSessionService {
                 entity.getSessionId(), entity.getCurrentQuestionIndex(), entity.getStatus());
 
             // 返回缓存的会话
-            return sessionCache.getSession(userId, entity.getSessionId()).orElse(null);
+            return sessionCache.getSession(userId, entity.getSessionId()).orElseThrow();
         } catch (Exception e) {
-            log.error("恢复会话失败: {}", e.getMessage(), e);
-            return null;
+            throw new BusinessException(ErrorCode.INTERNAL_ERROR, "恢复面试会话失败", e);
         }
     }
 
@@ -388,6 +385,10 @@ public class InterviewSessionService {
      * 获取当前问题
      */
     public InterviewQuestionDTO getCurrentQuestion(Long userId, String sessionId) {
+        return withSessionLock(userId, sessionId, () -> readCurrentQuestion(userId, sessionId));
+    }
+
+    private InterviewQuestionDTO readCurrentQuestion(Long userId, String sessionId) {
         CachedSession session = getOrRestoreSession(userId, sessionId);
         List<InterviewQuestionDTO> questions = session.getQuestions(objectMapper);
 
@@ -417,6 +418,10 @@ public class InterviewSessionService {
      * 如果是最后一题，自动触发异步评估
      */
     public SubmitAnswerResponse submitAnswer(Long userId, SubmitAnswerRequest request) {
+        return withSessionLock(userId, request.sessionId(), () -> submitCurrentAnswer(userId, request));
+    }
+
+    private SubmitAnswerResponse submitCurrentAnswer(Long userId, SubmitAnswerRequest request) {
         CachedSession session = getOrRestoreSession(userId, request.sessionId());
         List<InterviewQuestionDTO> questions = session.getQuestions(objectMapper);
 
@@ -439,18 +444,33 @@ public class InterviewSessionService {
 
         SessionStatus newStatus = hasNextQuestion ? SessionStatus.IN_PROGRESS : SessionStatus.COMPLETED;
 
-        if (newStatus == SessionStatus.COMPLETED) {
+        // 回填也持有会话锁。进程在数据库提交后退出时，下一次读取会从数据库重建。
+        if (session.getStatus() == SessionStatus.COMPLETED || session.getStatus() == SessionStatus.EVALUATED) {
+            throw new BusinessException(ErrorCode.INTERVIEW_ALREADY_COMPLETED, "面试已结束");
+        }
+        if (index != session.getCurrentIndex()) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "面试进度已变化，请刷新后继续");
+        }
+        if (!hasNextQuestion) {
             var owned = persistenceService.requireOwnedSession(userId, request.sessionId());
             llmProviderRegistry.resolveChatProviderId(userId, owned.getLlmProvider());
         }
-        persistSubmittedAnswer(userId, request, index, question, newIndex, newStatus);
+        sessionCache.invalidateProgress(userId, request.sessionId());
+        try {
+            persistenceService.submitAnswer(userId, request, question, newIndex, !hasNextQuestion);
+        } catch (BusinessException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new BusinessException(ErrorCode.INTERVIEW_ANSWER_SAVE_FAILED, "保存答案失败，请稍后重试", e);
+        }
 
-        // 更新 Redis 缓存。DB 已经持久化成功，缓存失败时可由后续读取从数据库恢复。
-        sessionCache.updateQuestions(userId, request.sessionId(), questions);
-        sessionCache.updateCurrentIndex(userId, request.sessionId(), newIndex);
-        if (newStatus == SessionStatus.COMPLETED) {
-            sessionCache.updateSessionStatus(userId, request.sessionId(), SessionStatus.COMPLETED);
-            enqueueEvaluationTask(userId, request.sessionId());
+        try {
+            sessionCache.saveProgress(userId, session, questions, newIndex, newStatus);
+        } catch (Exception e) {
+            log.warn("面试进度已落库，缓存写入失败: sessionId={}", request.sessionId(), e);
+        }
+        if (!hasNextQuestion) {
+            evaluateStreamProducer.sendEvaluateTask(request.sessionId());
         }
 
         log.info("会话 {} 提交答案: 问题{}, 剩余{}题",
@@ -464,42 +484,17 @@ public class InterviewSessionService {
         );
     }
 
-    private void persistSubmittedAnswer(Long userId, SubmitAnswerRequest request, int index,
-                                        InterviewQuestionDTO question, int newIndex,
-                                        SessionStatus newStatus) {
-        try {
-            persistenceService.saveAnswer(
-                userId, request.sessionId(), index,
-                question.question(), question.category(),
-                request.answer(), 0, null  // 分数在报告生成时更新
-            );
-            persistenceService.updateCurrentQuestionIndex(userId, request.sessionId(), newIndex);
-            persistenceService.updateSessionStatus(userId, request.sessionId(),
-                newStatus == SessionStatus.COMPLETED
-                    ? InterviewSessionEntity.SessionStatus.COMPLETED
-                    : InterviewSessionEntity.SessionStatus.IN_PROGRESS);
-        } catch (BusinessException e) {
-            throw e;
-        } catch (Exception e) {
-            log.error("保存答案到数据库失败: sessionId={}, questionIndex={}",
-                request.sessionId(), index, e);
-            throw new BusinessException(ErrorCode.INTERVIEW_ANSWER_SAVE_FAILED,
-                "保存答案失败，请稍后重试");
-        }
-    }
-
-    private void enqueueEvaluationTask(Long userId, String sessionId) {
-        var owned = persistenceService.requireOwnedSession(userId, sessionId);
-        llmProviderRegistry.resolveChatProviderId(userId, owned.getLlmProvider());
-        persistenceService.updateEvaluateStatus(userId, sessionId, AsyncTaskStatus.PENDING, null);
-        evaluateStreamProducer.sendEvaluateTask(sessionId);
-        log.info("会话 {} 已完成所有问题，评估任务已入队", sessionId);
-    }
-
     /**
      * 暂存答案（不进入下一题）
      */
     public void saveAnswer(Long userId, SubmitAnswerRequest request) {
+        withSessionLock(userId, request.sessionId(), () -> {
+            saveCurrentDraft(userId, request);
+            return null;
+        });
+    }
+
+    private void saveCurrentDraft(Long userId, SubmitAnswerRequest request) {
         CachedSession session = getOrRestoreSession(userId, request.sessionId());
         List<InterviewQuestionDTO> questions = session.getQuestions(objectMapper);
 
@@ -508,18 +503,18 @@ public class InterviewSessionService {
             throw new BusinessException(ErrorCode.INTERVIEW_QUESTION_NOT_FOUND, "无效的问题索引: " + index);
         }
 
+        if (session.getStatus() == SessionStatus.COMPLETED || session.getStatus() == SessionStatus.EVALUATED
+                || index != session.getCurrentIndex()) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "面试进度已变化，请刷新后再暂存");
+        }
+
         // 更新问题答案
         InterviewQuestionDTO question = questions.get(index);
         InterviewQuestionDTO answeredQuestion = question.withAnswer(request.answer());
         questions.set(index, answeredQuestion);
 
         // 更新 Redis 缓存
-        sessionCache.updateQuestions(userId, request.sessionId(), questions);
-
-        // 更新状态为进行中
-        if (session.getStatus() == SessionStatus.CREATED) {
-            sessionCache.updateSessionStatus(userId, request.sessionId(), SessionStatus.IN_PROGRESS);
-        }
+        sessionCache.saveProgress(userId, session, questions, index, SessionStatus.IN_PROGRESS);
 
         // 保存答案到数据库（不更新currentIndex）
         try {
@@ -531,7 +526,7 @@ public class InterviewSessionService {
             persistenceService.updateSessionStatus(userId, request.sessionId(),
                 InterviewSessionEntity.SessionStatus.IN_PROGRESS);
         } catch (Exception e) {
-            log.warn("暂存答案到数据库失败: {}", e.getMessage());
+            log.warn("暂存答案到数据库失败: sessionId={}", request.sessionId(), e);
         }
 
         log.info("会话 {} 暂存答案: 问题{}", request.sessionId(), index);
@@ -541,6 +536,13 @@ public class InterviewSessionService {
      * 提前交卷（触发异步评估）
      */
     public void completeInterview(Long userId, String sessionId) {
+        withSessionLock(userId, sessionId, () -> {
+            completeSession(userId, sessionId);
+            return null;
+        });
+    }
+
+    private void completeSession(Long userId, String sessionId) {
         var owned = persistenceService.requireOwnedSession(userId, sessionId);
         llmProviderRegistry.resolveChatProviderId(userId, owned.getLlmProvider());
         CachedSession session = getOrRestoreSession(userId, sessionId);
@@ -581,12 +583,7 @@ public class InterviewSessionService {
         }
 
         // 2. 缓存未命中，从数据库恢复
-        CachedSession restoredSession = restoreSessionFromDatabase(userId, sessionId);
-        if (restoredSession == null) {
-            throw new BusinessException(ErrorCode.INTERVIEW_SESSION_NOT_FOUND);
-        }
-
-        return restoredSession;
+        return restoreOnMiss(userId, sessionId);
     }
 
     /**

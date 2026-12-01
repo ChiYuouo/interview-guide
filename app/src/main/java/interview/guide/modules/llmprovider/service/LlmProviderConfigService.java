@@ -11,7 +11,9 @@ import interview.guide.modules.llmprovider.dto.AsrConfigDTO;
 import interview.guide.modules.llmprovider.dto.AsrConfigRequest;
 import interview.guide.modules.llmprovider.dto.CreateProviderRequest;
 import interview.guide.modules.llmprovider.dto.DefaultProviderDTO;
+import interview.guide.modules.llmprovider.dto.DefaultProviderResponse;
 import interview.guide.modules.llmprovider.dto.ProviderDTO;
+import interview.guide.modules.llmprovider.dto.ProviderPresetResponse;
 import interview.guide.modules.llmprovider.dto.ProviderTestResult;
 import interview.guide.modules.llmprovider.dto.TtsConfigDTO;
 import interview.guide.modules.llmprovider.dto.TtsConfigRequest;
@@ -30,6 +32,8 @@ import org.springframework.boot.http.client.InetAddressFilter;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.client.RestClient;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.ObjectMapper;
@@ -51,6 +55,8 @@ import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -132,6 +138,20 @@ public class LlmProviderConfigService {
 
   // ===== Read operations (read lock) =====
 
+  public Map<String, ProviderPresetResponse> getPresets() {
+    Map<String, ProviderPresetResponse> presets = new LinkedHashMap<>();
+    if (properties.getProviders() == null) return presets;
+    properties.getProviders().forEach((id, config) -> {
+      var models = new LinkedHashSet<String>();
+      if (config == null || trimOrNull(config.getModel()) == null) return;
+      models.add(config.getModel());
+      models.addAll(config.getAlternativeModels());
+      presets.put(id, new ProviderPresetResponse(config.getBaseUrl(), List.copyOf(models),
+          config.getEmbeddingModel(), config.getEmbeddingDimensions(), config.getTemperature()));
+    });
+    return presets;
+  }
+
   @Transactional
   public List<ProviderDTO> listProviders(Long userId) {
     initializeUserProviders(userId);
@@ -193,17 +213,18 @@ public class LlmProviderConfigService {
   }
 
   @Transactional
-  public DefaultProviderDTO getDefaultProvider(Long userId) {
+  public DefaultProviderResponse getDefaultProvider(Long userId) {
     initializeUserProviders(userId);
     rwLock.readLock().lock();
     try {
       if (!isDatabaseBacked()) {
-        return new DefaultProviderDTO(properties.getDefaultProvider(), properties.getDefaultEmbeddingProvider());
+        return new DefaultProviderResponse(properties.getDefaultProvider(), properties.getDefaultEmbeddingProvider(), null, false);
       }
       LlmGlobalSettingEntity setting = getGlobalSettingOrThrow(userId);
-      return new DefaultProviderDTO(
+      return new DefaultProviderResponse(
           setting.getDefaultChatProviderId(),
-          setting.getDefaultEmbeddingProviderId());
+          setting.getDefaultEmbeddingProviderId(), setting.getPendingEmbeddingProvider(),
+          setting.isEmbeddingRebuildFailed());
     } finally {
       rwLock.readLock().unlock();
     }
@@ -237,8 +258,19 @@ public class LlmProviderConfigService {
     initializeUserProviders(userId);
     rwLock.readLock().lock();
     try {
+      if (voiceProperties.getTtsProvider() == VoiceInterviewProperties.TtsProvider.DEEPSEEK) {
+        return TtsConfigDTO.builder()
+            .provider("deepseek")
+            .model("DeepSeek TTS")
+            .maskedApiKey(trimOrNull(voiceProperties.getDeepseekApiKey()) == null ? "未配置" : "已配置")
+            .voice(voiceProperties.getDeepseekVoice().name().toLowerCase(Locale.ROOT))
+            .format("pcm")
+            .sampleRate(24000)
+            .build();
+      }
       VoiceInterviewProperties.QwenTtsConfig tts = loadTtsConfig(userId, false);
       return TtsConfigDTO.builder()
+          .provider("dashscope")
           .url(tts.getUrl())
           .model(tts.getModel())
           .maskedApiKey(trimOrNull(tts.getApiKey()) == null ? "未配置" : "已配置")
@@ -302,6 +334,11 @@ public class LlmProviderConfigService {
     }
   }
 
+  private LlmGlobalSettingEntity lockSettings(Long userId) {
+    return globalSettingRepository.lockSettings(userId).orElseThrow(() ->
+        new BusinessException(ErrorCode.PROVIDER_CONFIG_READ_FAILED, "默认 Provider 配置未初始化"));
+  }
+
   // ===== Write operations (write lock) =====
 
   @Transactional
@@ -359,6 +396,7 @@ public class LlmProviderConfigService {
         return;
       }
       LlmProviderEntity provider = getProviderEntityOrThrow(userId, id);
+      LlmGlobalSettingEntity setting = lockSettings(userId);
 
       String trimmedBaseUrl = trimOrNull(request.baseUrl());
       if (request.baseUrl() != null && trimmedBaseUrl == null) {
@@ -373,6 +411,15 @@ public class LlmProviderConfigService {
         throw new BusinessException(ErrorCode.BAD_REQUEST, "apiKey 不能为空字符串");
       }
 
+      boolean changesIndex = (trimmedBaseUrl != null && !trimmedBaseUrl.equals(provider.getBaseUrl()))
+          || (request.embeddingModel() != null && !Objects.equals(trimOrNull(request.embeddingModel()), provider.getEmbeddingModel()))
+          || (request.embeddingDimensions() != null && !Objects.equals(request.embeddingDimensions(), provider.getEmbeddingDimensions()))
+          || (request.supportsEmbedding() != null && request.supportsEmbedding() != provider.isSupportsEmbedding());
+      boolean rebuildingTarget = id.equals(setting.getPendingEmbeddingProvider()) && !setting.isEmbeddingRebuildFailed();
+      if (changesIndex && (rebuildingTarget
+          || (id.equals(setting.getDefaultEmbeddingProviderId()) && globalSettingRepository.hasIndexedChunks(userId)))) {
+        throw new BusinessException(ErrorCode.BAD_REQUEST, "该向量配置正在使用，请新增 Provider 后通过重建切换模型");
+      }
       if (trimmedBaseUrl != null) provider.setBaseUrl(trimmedBaseUrl);
       if (trimmedModel != null) provider.setModel(trimmedModel);
       if (request.embeddingModel() != null) {
@@ -388,6 +435,10 @@ public class LlmProviderConfigService {
           provider.isSupportsEmbedding(),
           provider.getEmbeddingModel(),
           resolveEmbeddingDimensions(provider.getEmbeddingDimensions()));
+      if (changesIndex && id.equals(setting.getDefaultEmbeddingProviderId())) {
+        validateIndexTarget(provider);
+        globalSettingRepository.advanceEmbeddingEpoch(userId);
+      }
       if (request.temperature() != null) {
         provider.setTemperature(request.temperature());
       }
@@ -414,11 +465,13 @@ public class LlmProviderConfigService {
         return;
       }
       getProviderEntityOrThrow(userId, id);
-      LlmGlobalSettingEntity setting = getGlobalSettingOrThrow(userId);
-      if (id.equals(setting.getDefaultChatProviderId()) || id.equals(setting.getDefaultEmbeddingProviderId())) {
+      LlmGlobalSettingEntity setting = lockSettings(userId);
+      if (id.equals(setting.getDefaultChatProviderId()) || id.equals(setting.getDefaultEmbeddingProviderId())
+          || id.equals(setting.getPendingEmbeddingProvider())) {
         throw new BusinessException(ErrorCode.PROVIDER_DEFAULT_CANNOT_DELETE,
             "默认 Provider '" + id + "' 不可删除，请先切换默认 Provider");
       }
+
       providerRepository.deleteById(new LlmProviderEntity.Key(userId, id));
       registry.reload(userId);
       log.info("Deleted provider: id={}", id);
@@ -458,22 +511,26 @@ public class LlmProviderConfigService {
       if (providerId == null) {
         throw new BusinessException(ErrorCode.BAD_REQUEST, "defaultEmbeddingProvider 不能为空");
       }
+      LlmGlobalSettingEntity setting = lockSettings(userId);
       LlmProviderEntity provider = getProviderEntityOrThrow(userId, providerId);
-      String embeddingModel = trimOrNull(provider.getEmbeddingModel());
-      if (!provider.isSupportsEmbedding() || embeddingModel == null) {
-        throw new BusinessException(ErrorCode.BAD_REQUEST,
-            "Provider '" + providerId + "' 不支持 Embedding，不能设为默认向量服务");
-      }
-      validateEmbeddingConfig(
-          true,
-          embeddingModel,
-          resolveEmbeddingDimensions(provider.getEmbeddingDimensions()));
+      validateIndexTarget(provider);
       requireApiKey(provider);
-      LlmGlobalSettingEntity setting = getGlobalSettingOrThrow(userId);
-      setting.setDefaultEmbeddingProviderId(providerId);
+      if (setting.getPendingEmbeddingProvider() != null && !setting.isEmbeddingRebuildFailed()) {
+        if (providerId.equals(setting.getPendingEmbeddingProvider())) return;
+        throw new BusinessException(ErrorCode.BAD_REQUEST, "已有向量索引重建任务正在运行");
+      }
+      if (providerId.equals(setting.getDefaultEmbeddingProviderId())) {
+        setting.setPendingEmbeddingProvider(null);
+      } else if (setting.getDefaultEmbeddingProviderId() == null) {
+        setting.setDefaultEmbeddingProviderId(providerId);
+        setting.setPendingEmbeddingProvider(null);
+      } else {
+        setting.setPendingEmbeddingProvider(providerId);
+      }
+      setting.setEmbeddingRebuildFailed(false);
       globalSettingRepository.save(setting);
       registry.reload(userId);
-      log.info("Updated default embedding provider: {}", providerId);
+      log.info("Requested embedding index switch: {}", providerId);
     } finally {
       rwLock.writeLock().unlock();
     }
@@ -506,6 +563,9 @@ public class LlmProviderConfigService {
 
   @Transactional
   public void updateTtsConfig(Long userId, TtsConfigRequest request) {
+    if (voiceProperties.getTtsProvider() == VoiceInterviewProperties.TtsProvider.DEEPSEEK) {
+      throw new BusinessException(ErrorCode.BAD_REQUEST, "DeepSeek TTS 音色由部署配置管理");
+    }
     initializeUserProviders(userId);
     var setting = getGlobalSettingOrThrow(userId);
     var config = VOICE_JSON.readValue(setting.getTtsConfigJson(),
@@ -735,6 +795,12 @@ public class LlmProviderConfigService {
 
   public void requireVoiceConfigured(Long userId) {
     loadAsrConfig(userId, true);
+    if (voiceProperties.getTtsProvider() == VoiceInterviewProperties.TtsProvider.DEEPSEEK) {
+      if (trimOrNull(voiceProperties.getDeepseekApiKey()) == null) {
+        throw new BusinessException(ErrorCode.BAD_REQUEST, "DeepSeek TTS 需要设置 PROVIDER_DEEPSEEK_API_KEY");
+      }
+      return;
+    }
     loadTtsConfig(userId, true);
   }
 
@@ -892,6 +958,15 @@ public class LlmProviderConfigService {
       throw new BusinessException(ErrorCode.BAD_REQUEST, fieldName + " 不能为空");
     }
     return normalized;
+  }
+
+  private void validateIndexTarget(LlmProviderEntity provider) {
+    if (!provider.isEnabled() || !provider.isSupportsEmbedding() || trimOrNull(provider.getEmbeddingModel()) == null) {
+      throw new BusinessException(ErrorCode.BAD_REQUEST, "该 Provider 不支持 Embedding，不能作为默认向量服务");
+    }
+    if (!Integer.valueOf(1024).equals(resolveEmbeddingDimensions(provider.getEmbeddingDimensions()))) {
+      throw new BusinessException(ErrorCode.BAD_REQUEST, "当前知识库索引要求 1024 维");
+    }
   }
 
   private void validateEmbeddingConfig(

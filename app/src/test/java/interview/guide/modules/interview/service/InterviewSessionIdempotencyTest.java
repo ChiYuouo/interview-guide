@@ -12,6 +12,7 @@ import interview.guide.modules.interview.model.InterviewQuestionDTO;
 import interview.guide.modules.interview.model.InterviewSessionDTO;
 import interview.guide.modules.interview.model.InterviewSessionDTO.SessionStatus;
 import interview.guide.modules.interview.model.InterviewSessionEntity;
+import interview.guide.modules.interview.model.SubmitAnswerRequest;
 import interview.guide.modules.resume.service.ResumePersistenceService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -31,14 +32,14 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
-@DisplayName("文本面试创建幂等性")
+@DisplayName("文字面试的创建与进度一致性")
 class InterviewSessionIdempotencyTest {
 
   @Mock
@@ -77,14 +78,18 @@ class InterviewSessionIdempotencyTest {
     );
   }
 
-  @Test
-  @DisplayName("Redis 结果映射丢失后应从数据库恢复同一会话，不再次调用 LLM")
-  void restoresExistingSessionFromDatabaseWhenRedisMappingIsMissing() {
+  private void executeLockedOperation() {
     when(redisService.executeWithLock(anyString(), anyLong(), anyLong(), any(), any()))
         .thenAnswer(invocation -> {
           RedisService.LockedOperation<?> operation = invocation.getArgument(4);
           return operation.execute();
         });
+  }
+
+  @Test
+  @DisplayName("Redis 结果映射丢失后应从数据库恢复同一会话，不再次调用 LLM")
+  void restoresExistingSessionFromDatabaseWhenRedisMappingIsMissing() {
+    executeLockedOperation();
     String requestId = "request-20260803";
     String existingSessionId = "existing-session";
     InterviewQuestionDTO question = InterviewQuestionDTO.create(0, "什么是 JVM？", "JVM", "JVM");
@@ -157,22 +162,59 @@ class InterviewSessionIdempotencyTest {
   }
 
   @Test
-  @DisplayName("没有幂等键的会话保存失败时仍按原流程写入当前账号缓存")
-  void preservesCacheFallbackForNonIdempotentCreation() {
+  @DisplayName("网页直接提交第一题时，缓存一次写入正式回答、下一题号和进行中状态")
+  void submitsFirstAnswerWithoutReadingOrSavingDraft() {
+    executeLockedOperation();
+    long userId = 1L;
+    var first = InterviewQuestionDTO.create(0, "什么是 JVM？", "Java", "Java");
+    var second = InterviewQuestionDTO.create(1, "什么是 JIT？", "Java", "Java");
+    var session = new CachedSession("sid", "", null, null, null, List.of(first, second),
+        0, SessionStatus.CREATED, objectMapper);
+    when(sessionCache.getSession(userId, "sid")).thenReturn(Optional.of(session));
+    var request = new SubmitAnswerRequest("sid", 0, "正式回答");
+
+    var response = service.submitAnswer(userId, request);
+
+    assertThat(response.currentIndex()).isEqualTo(1);
+    var writes = inOrder(sessionCache, persistenceService);
+    writes.verify(sessionCache).invalidateProgress(userId, "sid");
+    writes.verify(persistenceService).submitAnswer(userId, request, first, 1, false);
+    writes.verify(sessionCache).saveProgress(userId, session, List.of(first.withAnswer("正式回答"), second),
+        1, SessionStatus.IN_PROGRESS);
+    verifyNoInteractions(evaluateStreamProducer);
+  }
+
+  @Test
+  @DisplayName("恢复已有会话遇到锁超时时，返回原错误并保留原题单")
+  void propagatesLockFailureWhenResumingExistingInterview() {
+    long userId = 1L;
+    var existing = new InterviewSessionEntity();
+    existing.setSessionId("sid");
+    when(persistenceService.findUnfinishedSession(userId, 7L)).thenReturn(Optional.of(existing));
+    var failure = new BusinessException(ErrorCode.INTERNAL_ERROR, "获取锁失败");
+    when(redisService.executeWithLock(anyString(), anyLong(), anyLong(), any(), any()))
+        .thenThrow(failure);
+    var request = new CreateInterviewRequest("", 3, 7L, false, "glm", "java-backend", "mid",
+        null, null, null);
+
+    assertThatThrownBy(() -> service.createSession(userId, request)).isSameAs(failure);
+    verifyNoInteractions(questionService);
+  }
+
+  @Test
+  @DisplayName("未传请求编号时，题单写库失败也不能创建仅存在于缓存的面试")
+  void requiresDurableQuestionsWithoutRequestId() {
     long userId = 2L;
     var questions = List.of(InterviewQuestionDTO.create(0, "什么是 JVM？", "JVM", "JVM"));
-    var request = new CreateInterviewRequest("简历文本", 8, null, true,
-        "glm", "java-backend", "mid", null, null, null);
+    var request = new CreateInterviewRequest("", 2, null, true, "glm", "java-backend", "mid",
+        null, null, null);
     when(llmProviderRegistry.resolveChatProviderId(userId, "glm")).thenReturn("glm");
     when(questionService.generateQuestionsBySkill(anyLong(), any(), anyString(), anyString(), any(), anyInt(), any(), any(), any()))
         .thenReturn(questions);
-    when(persistenceService.saveSession(eq(userId), anyString(), isNull(), eq(1), eq(questions),
-        eq("glm"), eq("java-backend"), eq("mid"))).thenThrow(new IllegalStateException("数据库不可用"));
+    when(persistenceService.saveSession(anyLong(), anyString(), any(), anyInt(), any(), any(), any(), any()))
+        .thenThrow(new IllegalStateException("模拟写库失败"));
 
-    InterviewSessionDTO result = service.createSession(userId, request);
-
-    assertThat(result.questions()).isEqualTo(questions);
-    verify(sessionCache).saveSession(userId, result.sessionId(), "简历文本", null, null, null,
-        questions, 0, SessionStatus.CREATED);
+    assertThatThrownBy(() -> service.createSession(userId, request)).isInstanceOf(BusinessException.class);
+    verifyNoInteractions(sessionCache);
   }
 }

@@ -7,6 +7,7 @@ import com.alibaba.dashscope.audio.qwen_tts_realtime.QwenTtsRealtimeConfig;
 import com.alibaba.dashscope.audio.qwen_tts_realtime.QwenTtsRealtimeParam;
 import com.google.gson.JsonObject;
 import interview.guide.modules.voiceinterview.config.VoiceInterviewProperties;
+import interview.guide.modules.llmprovider.model.LlmGlobalSettingEntity;
 import interview.guide.modules.llmprovider.service.LlmProviderConfigService;
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.Response;
@@ -44,7 +45,7 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 @Slf4j
 @Service
-public class QwenTtsService {
+public class QwenTtsService implements InterviewSpeechSynthesizer {
     private final LlmProviderConfigService configs;
     private final int connectTimeoutSeconds;
 
@@ -63,10 +64,22 @@ public class QwenTtsService {
      * The method uses CountDownLatch to wait for synthesis completion with a 30-second
      * timeout to prevent indefinite blocking.
      *
+     * @param text Text to synthesize (null, empty, or whitespace-only text returns empty array)
+     * @return PCM audio data at configured sample rate, or empty array if synthesis fails
+     */
+    @Override
+    public byte[] synthesize(String text) {
+        return synthesize(LlmGlobalSettingEntity.ADMIN_USER_ID, text);
+    }
+
+    /**
+     * Synthesize text to speech audio for a specific user.
+     *
      * @param userId Owner of the voice interview
      * @param text Text to synthesize (null, empty, or whitespace-only text returns empty array)
      * @return PCM audio data at configured sample rate, or empty array if synthesis fails
      */
+    @Override
     public byte[] synthesize(Long userId, String text) {
         // Handle null, empty, or whitespace-only text
         if (text == null || text.trim().isEmpty()) {
@@ -74,7 +87,17 @@ public class QwenTtsService {
             return new byte[0];
         }
 
-        var runtime = configs.getTtsRuntimeConfig(userId);
+        VoiceInterviewProperties.QwenTtsConfig runtime;
+        try {
+            runtime = configs.getTtsRuntimeConfig(userId);
+        } catch (Exception e) {
+            log.warn("语音合成缺少百炼 TTS API Key: userId={}, error={}", userId, e.getMessage());
+            return new byte[0];
+        }
+        if (runtime == null || runtime.getApiKey() == null || runtime.getApiKey().isBlank()) {
+            log.warn("语音合成缺少百炼 TTS API Key: userId={}", userId);
+            return new byte[0];
+        }
         log.debug("Starting TTS synthesis for text: {} characters", text.length());
 
         // Latch for synchronous waiting

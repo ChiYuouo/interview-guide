@@ -9,6 +9,7 @@ import { ROUTE_PATTERNS, ROUTES } from './constants/routes';
 import { authApi } from './api/auth';
 import { SESSION_EXPIRED_EVENT, MODEL_CONFIGURATION_REQUIRED_EVENT, SessionExpiredError, getErrorMessage } from './api/request';
 import type { UserSession } from './types/auth';
+import { createUuid } from './utils/uuid';
 
 // Lazy load components
 const UploadPage = lazy(() => import('./pages/UploadPage'));
@@ -148,7 +149,7 @@ function InterviewWrapper() {
   if (!requestId && !activeSessionId && !entryState.sessionIdToResume) {
     return (
       <Navigate
-        to={ROUTES.interviewCreate(crypto.randomUUID())}
+        to={ROUTES.interviewCreate(createUuid())}
         replace
         state={{ ...entryState, resumeId: effectiveResumeId }}
       />

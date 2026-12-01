@@ -7,3 +7,18 @@
 # These are Windows script files and should use crlf
 *.bat           text eol=crlf
 
+# Hash-verified RAG evaluation fixtures and archived text artifacts must keep LF
+app/src/test/resources/rag-eval/**/*.json text eol=lf
+app/src/test/resources/rag-eval/**/*.jsonl text eol=lf
+app/src/test/resources/rag-eval/**/*.md text eol=lf
+app/src/test/resources/rag-eval/**/*.txt text eol=lf
+app/src/test/resources/rag-eval/**/*.patch text eol=lf
+app/src/test/resources/rag-eval/**/*.csv text eol=lf
+docs/testing/**/*.json text eol=lf
+docs/testing/**/*.jsonl text eol=lf
+docs/testing/**/*.md text eol=lf
+docs/testing/**/*.txt text eol=lf
+docs/testing/**/*.xml text eol=lf
+docs/testing/**/*.csv text eol=lf
+docs/testing/**/*.java text eol=lf
+*.gz binary

@@ -5,8 +5,10 @@ import interview.guide.modules.auth.model.AccountPrincipal;
 import interview.guide.modules.auth.model.AccountRole;
 import interview.guide.modules.auth.model.UserAccountEntity;
 import interview.guide.modules.llmprovider.dto.DefaultProviderDTO;
+import interview.guide.modules.llmprovider.dto.DefaultProviderResponse;
 import interview.guide.modules.llmprovider.dto.ProviderDTO;
 import interview.guide.modules.llmprovider.service.LlmProviderConfigService;
+import tools.jackson.databind.json.JsonMapper;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -37,6 +39,16 @@ class LlmProviderControllerTest {
     @InjectMocks private LlmProviderController controller;
 
     @Test
+    @DisplayName("旧客户端可只提交目标向量服务，无需携带重建状态字段")
+    void acceptsEmbeddingSwitchRequest() {
+        var request = JsonMapper.builder().build().readValue(
+            "{\"defaultEmbeddingProvider\":\"target\"}", DefaultProviderDTO.class);
+        controller.updateDefaultEmbeddingProvider(admin(), request);
+        assertEquals("target", request.defaultEmbeddingProvider());
+        verify(configService).updateDefaultEmbeddingProvider(1L, request);
+    }
+
+    @Test
     @DisplayName("listProviders 返回 provider 列表")
     void listProvidersReturnsProviderList() {
         ProviderDTO dto = ProviderDTO.builder()
@@ -59,9 +71,9 @@ class LlmProviderControllerTest {
     @DisplayName("getDefaultProvider 返回全局默认 provider")
     void getDefaultProviderReturnsDefaultProvider() {
         when(configService.getDefaultProvider(1L))
-            .thenReturn(new DefaultProviderDTO("glm"));
+            .thenReturn(new DefaultProviderResponse("glm", "dashscope", null, false));
 
-        Result<DefaultProviderDTO> result = controller.getDefaultProvider(admin());
+        Result<DefaultProviderResponse> result = controller.getDefaultProvider(admin());
 
         assertEquals(200, result.getCode());
         assertEquals("glm", result.getData().defaultProvider());
